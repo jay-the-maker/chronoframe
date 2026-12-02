@@ -28,7 +28,8 @@ QT_EPOCH = datetime(1904, 1, 1, tzinfo=timezone.utc)
 QT_UNSET_WINDOW = timedelta(hours=36)
 FUTURE_GRACE = timedelta(hours=24)
 EARLIEST_YEAR = 1900
-EPOCH_YEARS = {1969, 1970}
+# 1904 is the QuickTime epoch. 1969 and 1970 are the Unix epoch, including a zone shift.
+EPOCH_YEARS = {1904, 1969, 1970}
 
 IMAGE_EXTENSIONS = {
     ".jpg",
@@ -91,9 +92,10 @@ def find_tool(name: str) -> str | None:
 def trustworthy(local_naive: datetime, now: datetime) -> bool:
     """False for epoch-reset years, impossible years, and dates in the future.
 
-    1969 and 1970 are treated as epoch-reset values (including a timezone-shifted
-    Unix epoch of 1969-12-31). Years before 1900 are not usable capture dates.
-    A date more than 24 hours ahead of ``now`` is untrustworthy.
+    1904, 1969, and 1970 are treated as epoch-reset values (QuickTime epoch,
+    and the Unix epoch including a timezone shift to 1969-12-31). Years before
+    1900 are not usable capture dates. A date more than 24 hours ahead of
+    ``now`` is untrustworthy.
     """
     if local_naive.tzinfo is not None:
         raise ValueError("trustworthy() expects a naive local datetime")

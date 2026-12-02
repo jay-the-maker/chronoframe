@@ -45,6 +45,6 @@ end if
 do shell script command & " > " & quoted form of summaryFile & " 2>&1; true"
 set output to do shell script "cat " & quoted form of summaryFile
 if output is "" then
-	set output to "ChronoFrame finished without a summary. See the target/_chronoframe-logs folder."
+	set output to "ChronoFrame finished without a summary. See the target/_admin/chronoframe folder."
 end if
 display dialog output buttons {"OK"} default button 1
