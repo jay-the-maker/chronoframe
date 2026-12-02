@@ -8,6 +8,7 @@ file this call created with O_EXCL after verification failed.
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import hashlib
 import hmac
@@ -15,6 +16,7 @@ import logging
 import os
 import secrets
 import stat
+import sys
 from pathlib import Path
 
 logger = logging.getLogger("chronoframe")
@@ -101,7 +103,9 @@ def safe_copy(src: Path, dst: Path, expected_sha256: str) -> None:
         except OSError as exc:
             if exc.errno not in _LINK_UNSUPPORTED:
                 raise
-            _copy_exclusive(tmp, dst, expected)
+            # The temp file is already complete and fsynced. Publish it by rename
+            # so a crash cannot leave a short file at the official name.
+            _rename_exclusive(tmp, dst)
     except Exception:
         discard_partial(tmp)
         raise
@@ -132,44 +136,50 @@ def discard_partial(path: Path) -> None:
     os.unlink(path)
 
 
-def _copy_exclusive(src: Path, dst: Path, expected: str) -> None:
-    """Publish ``src`` to a new ``dst`` when the filesystem has no hard links."""
-    if dst.exists() or dst.is_symlink():
+def _rename_exclusive(src: Path, dst: Path) -> None:
+    """Move ``src`` onto ``dst`` only when ``dst`` does not exist.
+
+    ``os.rename`` replaces an existing file. Linux ``renameat2(RENAME_NOREPLACE)``
+    and macOS ``renamex_np(RENAME_EXCL)`` do not.
+    """
+    if dst.is_symlink() or dst.exists():
         raise FileExistsError(dst)
-    in_fd = os.open(src, os.O_RDONLY | _NOFOLLOW)
-    out_fd = -1
-    try:
-        out_fd = os.open(dst, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-        while True:
-            chunk = os.read(in_fd, 1024 * 1024)
-            if not chunk:
-                break
-            _write_all(out_fd, chunk)
-        os.fsync(out_fd)
-    except Exception:
-        if out_fd >= 0:
-            os.close(out_fd)
-            out_fd = -1
-        _rollback_exclusive(dst)
-        raise
-    finally:
-        os.close(in_fd)
-        if out_fd >= 0:
-            os.close(out_fd)
-    if not hashes_equal(hash_file(dst), expected):
-        _rollback_exclusive(dst)
-        raise RuntimeError("exclusive copy verification failed")
-
-
-def _rollback_exclusive(path: Path) -> None:
-    """Remove a regular file this call created with O_EXCL. Never follows symlinks."""
-    try:
-        info = os.lstat(path)
-    except FileNotFoundError:
+    src_b = os.fsencode(src)
+    dst_b = os.fsencode(dst)
+    if sys.platform.startswith("linux"):
+        _renameat2(src_b, dst_b, flags=1)  # RENAME_NOREPLACE
         return
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        raise RuntimeError(f"refusing to roll back {path}")
-    os.unlink(path)
+    if sys.platform == "darwin":
+        _renamex_np(src_b, dst_b, flags=0x4)  # RENAME_EXCL
+        return
+    raise OSError(errno.ENOTSUP, "exclusive rename is not available on this platform")
+
+
+def _renameat2(src: bytes, dst: bytes, flags: int) -> None:
+    libc = ctypes.CDLL(None, use_errno=True)
+    if not hasattr(libc, "renameat2"):
+        raise OSError(errno.ENOTSUP, "renameat2 is not available")
+    at_fdcwd = -100
+    result = libc.renameat2(at_fdcwd, src, at_fdcwd, dst, flags)
+    if result == 0:
+        return
+    err = ctypes.get_errno()
+    if err == errno.EEXIST:
+        raise FileExistsError(os.fsdecode(dst))
+    raise OSError(err, os.strerror(err), os.fsdecode(dst))
+
+
+def _renamex_np(src: bytes, dst: bytes, flags: int) -> None:
+    libc = ctypes.CDLL(None, use_errno=True)
+    if not hasattr(libc, "renamex_np"):
+        raise OSError(errno.ENOTSUP, "renamex_np is not available")
+    result = libc.renamex_np(src, dst, flags)
+    if result == 0:
+        return
+    err = ctypes.get_errno()
+    if err == errno.EEXIST:
+        raise FileExistsError(os.fsdecode(dst))
+    raise OSError(err, os.strerror(err), os.fsdecode(dst))
 
 
 def _write_all(fd: int, chunk: bytes) -> None:

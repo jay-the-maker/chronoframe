@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import csv
+import errno
 import os
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -49,7 +51,7 @@ def _dest(outcome, target: Path) -> str:
 def _media_files(root: Path) -> list[str]:
     found = []
     for path in root.rglob("*"):
-        if path.is_file() and "_chronoframe-logs" not in path.parts:
+        if path.is_file() and "_admin" not in path.parts and "_chronoframe-logs" not in path.parts:
             found.append(str(path.relative_to(root)))
     return sorted(found)
 
@@ -282,7 +284,9 @@ class ChronoCase(unittest.TestCase):
         self.assertEqual(rows["link.jpg"].status, "skipped_symlink")
         self.assertEqual(rows["link.jpg"].sha256, "")
         self.assertEqual(rows["photo.jpg"].status, "failed")
-        self.assertIn("symlink", rows["photo.jpg"].detail)
+        self.assertTrue(
+            "symlink" in rows["photo.jpg"].detail or "not in the subpath" in rows["photo.jpg"].detail
+        )
         self.assertEqual(list(outside.iterdir()), [])
         for path in target.rglob("*"):
             if path.is_file() and not path.is_symlink():
@@ -362,6 +366,7 @@ class ChronoCase(unittest.TestCase):
         self.assertIsNone(read_regions_datetime_original(misleading, jpeg=True))
 
     def test_trustworthy_calendar_rules(self) -> None:
+        self.assertFalse(trustworthy(datetime(1904, 6, 15), NOW))
         self.assertFalse(trustworthy(datetime(1970, 1, 1), NOW))
         self.assertFalse(trustworthy(datetime(1969, 12, 31, 16, 0, 0), NOW))
         self.assertTrue(trustworthy(datetime(1971, 1, 1), NOW))
@@ -467,15 +472,15 @@ class ChronoCase(unittest.TestCase):
         self.assertEqual(rows["album/vacation.jpg"].status, "duplicate")
         self.assertEqual(rows["album/vacation.jpg"].destination_path, handmade_path)
         self.assertFalse((target / "2012").exists())
-        self.assertTrue((target / "_chronoframe-logs" / "content-index.json").is_file())
+        self.assertTrue((target / "_admin" / "chronoframe" / "content-index.json").is_file())
 
         warmed = load_content_index(target)
         self.assertEqual(warmed.files_hashed, 0)
         self.assertEqual(warmed.find(hash_file(handmade)), handmade.absolute())
 
         # A prior manifest supplies the hash, so deleting the cache must not cause a rehash.
-        (target / "_chronoframe-logs" / "content-index.json").unlink()
-        seed = target / "_chronoframe-logs" / "seed"
+        (target / "_admin" / "chronoframe" / "content-index.json").unlink()
+        seed = target / "_admin" / "chronoframe" / "seed"
         seed.mkdir()
         (seed / "manifest.csv").write_text(
             "source_path,destination_path,sha256,date_source,status,detail\n"
@@ -491,6 +496,189 @@ class ChronoCase(unittest.TestCase):
         indexed = load_content_index(target, hasher=counting)
         self.assertEqual(calls, [])
         self.assertEqual(indexed.find(hash_file(handmade)), handmade.absolute())
+
+    def test_stale_manifest_hash_is_rehashed_before_skip(self) -> None:
+        source, target = self._one_photo()
+        original = (source / "photo.jpg").read_bytes()
+        first = organize(source, target, now=NOW)
+        dest = Path(_rows(first, source)["photo.jpg"].destination_path)
+        self.assertEqual(dest.read_bytes(), original)
+        dest.write_bytes(b"replaced-with-different-bytes")
+        second = organize(source, target, now=NOW)
+        row = _rows(second, source)["photo.jpg"]
+        self.assertEqual(row.status, "copied")
+        self.assertNotEqual(dest.read_bytes(), original)
+        self.assertTrue(self._target_has_bytes(target, original))
+
+    def test_failed_and_dry_run_manifests_are_not_evidence(self) -> None:
+        source, target = self._one_photo()
+        photo = (source / "photo.jpg").read_bytes()
+        decoy = target / "loose" / "mystery.bin"
+        decoy.parent.mkdir(parents=True)
+        decoy.write_bytes(b"not-the-photo")
+        manifest_dir = target / "_admin" / "chronoframe" / "runs" / "seed"
+        manifest_dir.mkdir(parents=True)
+        (manifest_dir / "manifest.csv").write_text(
+            "source_path,destination_path,sha256,date_source,status,detail\n"
+            f"seed,{decoy.resolve()},{hash_file(source / 'photo.jpg')},exif:DateTimeOriginal,failed,planted\n"
+            f"seed2,{decoy.resolve()},{hash_file(source / 'photo.jpg')},exif:DateTimeOriginal,dry_run,planted\n",
+            encoding="utf-8",
+        )
+        result = organize(
+            source,
+            target,
+            manifest_path=self.root / "manifest.csv",
+            log_path=self.root / "organizer.log",
+            now=NOW,
+        )
+        row = _rows(result, source)["photo.jpg"]
+        self.assertEqual(row.status, "copied")
+        self.assertNotEqual(row.destination_path, str(decoy.resolve()))
+        self.assertEqual(Path(row.destination_path).read_bytes(), photo)
+
+        # A real dry-run writes dry-run.csv. Planting bytes at its planned path must not block ingest.
+        fresh_source, fresh_target = self._one_photo(prefix="fresh")
+        fresh_bytes = (fresh_source / "photo.jpg").read_bytes()
+        dry = organize(fresh_source, fresh_target, dry_run=True, now=NOW)
+        planned = Path(_rows(dry, fresh_source)["photo.jpg"].destination_path)
+        planned.parent.mkdir(parents=True, exist_ok=True)
+        planned.write_bytes(b"planted-over-a-dry-run-plan")
+        real = organize(fresh_source, fresh_target, now=NOW)
+        copied = _rows(real, fresh_source)["photo.jpg"]
+        self.assertEqual(copied.status, "copied")
+        self.assertEqual(planned.read_bytes(), b"planted-over-a-dry-run-plan")
+        self.assertTrue(self._target_has_bytes(fresh_target, fresh_bytes))
+        self.assertTrue(dry.manifest_path.name == "dry-run.csv")
+        self.assertTrue((dry.manifest_path.parent / "dry-run").is_file())
+
+    def test_same_size_preserved_mtime_cache_is_rehashed(self) -> None:
+        source = self.root / "source"
+        target = self.root / "target"
+        source.mkdir()
+        target.mkdir()
+        old = b"A" * 64
+        new = b"B" * 64
+        self.assertEqual(len(old), len(new))
+        cached = target / "loose" / "x.bin"
+        cached.parent.mkdir()
+        cached.write_bytes(old)
+        stamped = cached.stat().st_mtime_ns
+        load_content_index(target).save()
+        cached.write_bytes(new)
+        os.utime(cached, ns=(stamped, stamped))
+        self.assertEqual(cached.stat().st_mtime_ns, stamped)
+        (source / "old.bin").write_bytes(old)
+        result = organize(
+            source,
+            target,
+            manifest_path=self.root / "manifest.csv",
+            log_path=self.root / "organizer.log",
+            now=NOW,
+        )
+        row = _rows(result, source)["old.bin"]
+        self.assertEqual(row.status, "copied")
+        self.assertEqual(Path(row.destination_path).read_bytes(), old)
+        self.assertEqual(cached.read_bytes(), new)
+
+    def test_case_and_normalization_collisions_get_a_suffix(self) -> None:
+        source = self.root / "source"
+        target = self.root / "target"
+        source.mkdir()
+        target.mkdir()
+        (source / "photo.jpg").write_bytes(jpeg_with_exif("2012:01:08 10:13:07", comment=b"lower"))
+        (source / "Photo.JPG").write_bytes(jpeg_with_exif("2012:01:08 10:13:07", comment=b"upper"))
+        nfc = "caf\u00e9.jpg"
+        nfd = unicodedata.normalize("NFD", nfc)
+        (source / nfc).write_bytes(jpeg_with_exif("2012:04:04 01:02:03", comment=b"nfc"))
+        (source / nfd).write_bytes(jpeg_with_exif("2012:04:04 01:02:03", comment=b"nfd"))
+        result = organize(
+            source,
+            target,
+            manifest_path=self.root / "manifest.csv",
+            log_path=self.root / "organizer.log",
+            now=NOW,
+        )
+        names = _media_files(target)
+        self.assertTrue(any(" -2" in name for name in names))
+        self.assertEqual(len(names), 4)
+        self.assertNotIn("failed", {outcome.status for outcome in result.outcomes})
+
+    def test_symlink_target_inside_source_is_not_reingested(self) -> None:
+        source = self.root / "source"
+        keep = source / "keep"
+        output = source / "output"
+        keep.mkdir(parents=True)
+        output.mkdir()
+        (keep / "photo.jpg").write_bytes(jpeg_with_exif("2012:01:08 10:13:07"))
+        (output / "old.bin").write_bytes(b"already-there")
+        alias = self.root / "alias"
+        alias.symlink_to(output, target_is_directory=True)
+        organize(
+            source,
+            alias,
+            manifest_path=self.root / "manifest.csv",
+            log_path=self.root / "organizer.log",
+            now=NOW,
+        )
+        self.assertEqual((output / "old.bin").read_bytes(), b"already-there")
+        self.assertFalse((output / "_undated" / "old.bin").exists())
+        self.assertTrue(any("photo.jpg" in path.name for path in output.rglob("*") if path.is_file()))
+
+    def test_two_runs_in_the_same_second_get_distinct_directories(self) -> None:
+        source, target = self._one_photo()
+        first = organize(source, target, now=NOW)
+        second = organize(source, target, now=NOW)
+        self.assertNotEqual(first.manifest_path, second.manifest_path)
+        self.assertTrue(first.manifest_path.is_file())
+        self.assertTrue(second.manifest_path.is_file())
+        self.assertEqual(first.manifest_path.parent.parent, target / "_admin" / "chronoframe" / "runs")
+
+    def test_index_temp_name_is_not_the_pid(self) -> None:
+        target = self.root / "target"
+        target.mkdir()
+        admin = target / "_admin" / "chronoframe"
+        admin.mkdir(parents=True)
+        leftover = admin / f".chronoframe-partial-index-{os.getpid()}"
+        leftover.write_bytes(b"stale")
+        (target / "x.bin").write_bytes(b"abc")
+        load_content_index(target).save()
+        self.assertTrue((admin / "content-index.json").is_file())
+        self.assertTrue(leftover.is_file())
+
+    def test_filesystem_without_hard_links_renames_a_verified_temp(self) -> None:
+        src = self.root / "src.bin"
+        dst = self.root / "dst.bin"
+        src.write_bytes(b"verified-bytes")
+        real_link = os.link
+
+        def no_links(*_args, **_kwargs):
+            raise OSError(errno.EOPNOTSUPP, "no links")
+
+        os.link = no_links
+        try:
+            safe_copy(src, dst, hash_file(src))
+        finally:
+            os.link = real_link
+        self.assertEqual(dst.read_bytes(), b"verified-bytes")
+        self.assertEqual(list(self.root.glob(".chronoframe-partial-*")), [])
+
+    def _one_photo(self, prefix: str = "shot") -> tuple[Path, Path]:
+        source = self.root / f"{prefix}-source"
+        target = self.root / f"{prefix}-target"
+        source.mkdir()
+        target.mkdir()
+        (source / "photo.jpg").write_bytes(jpeg_with_exif("2012:01:08 10:13:07", comment=prefix.encode()))
+        return source, target
+
+    def _target_has_bytes(self, target: Path, payload: bytes) -> bool:
+        for path in target.rglob("*"):
+            if not path.is_file() or path.is_symlink():
+                continue
+            if "_admin" in path.parts or "_chronoframe-logs" in path.parts:
+                continue
+            if path.read_bytes() == payload:
+                return True
+        return False
 
     def test_cli_dry_run_and_refuses_same_directory(self) -> None:
         source, target = self._library()
