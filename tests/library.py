@@ -34,6 +34,9 @@ def populate(source: Path) -> None:
     (source / "photo.jpg").write_bytes(photo)
     (source / "zz_dup").mkdir()
     (source / "zz_dup" / "photo.jpg").write_bytes(photo)
+    # Same bytes, different filename. This must not get its own copy.
+    (source / "zz_alias").mkdir()
+    (source / "zz_alias" / "vacation.jpg").write_bytes(photo)
     (source / "zz_coll").mkdir()
     (source / "zz_coll" / "photo.jpg").write_bytes(jpeg_with_exif(PHOTO_EXIF, comment=b"collision"))
 

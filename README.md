@@ -33,7 +33,7 @@ python3 -m chronoframe --source /path/to/dump --target /path/to/archive --dry-ru
   --manifest /tmp/chronoframe-dry.csv --log /tmp/chronoframe-dry.log
 ```
 
-Originals stay where they are. The target only receives new copies. A second run skips a file whose bytes are already at the planned name.
+Originals stay where they are. The target only receives new copies. If the same sha256 is already anywhere in the target, under any filename, the file is skipped. The manifest status is `duplicate` and the destination column is the existing path.
 
 Each run writes a CSV manifest and a log. The default location is `Target/_chronoframe-logs/<timestamp>-<pid>/`. Dry-run writes that same record and does not create year folders. Pass `--manifest` and `--log` to put them somewhere else. Those paths must not already exist; the tool will not overwrite them.
 
@@ -65,8 +65,8 @@ If the file name already starts with `YYYY-MM-DDTHHMMSS `, that prefix is not ad
 
 - Copy only. The tool never moves or deletes a source file, and it never overwrites a file that was already in the target.
 - sha256 is computed on the source and again on the copy. They have to match.
-- The same bytes already stored under the planned name, or under a ` -2` / ` -3` variant of that name, are skipped.
-- The same name with different bytes is stored as `name -2.ext`, then ` -3`, and so on, with the suffix before the extension.
+- Dedup is by content across the whole target. The index is built from earlier `_chronoframe-logs` manifests, then by hashing target files that no manifest lists. It is cached at `Target/_chronoframe-logs/content-index.json` (size and mtime), so a rerun does not read those files again. A manifest entry is trusted while that destination path still exists.
+- The same name with different bytes is stored as `name -2.ext`, then ` -3`, and so on, with the suffix before the extension. That happens only when the new bytes are not already in the target.
 - The file name is kept within 255 bytes by shortening the original-name portion. The timestamp, the collision suffix, and the extension are kept.
 - Symlinks are not followed. A symlink planted inside the target is not written through.
 - A crashed copy can leave a `.chronoframe-partial-...` file. Those are this tool's temporary files. It does not delete anything else. You can remove a leftover partial by hand; the next run will not treat it as a finished copy.

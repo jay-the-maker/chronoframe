@@ -14,6 +14,7 @@ from pathlib import Path
 
 from chronoframe.copying import hash_file, safe_copy
 from chronoframe.dates import DateDecision, decide_date, exiftool_records, looks_like_takeout
+from chronoframe.index import load_content_index
 from chronoframe.naming import compose_filename, destination_directory, split_ext
 
 logger = logging.getLogger("chronoframe")
@@ -105,6 +106,7 @@ def organize(
     clock = _local_now(now)
     manifest, log_file = _open_outputs(target_path, manifest_path, log_path)
     copy = copier or safe_copy
+    index = None
     outcomes: list[Outcome] = []
 
     def record(outcome: Outcome) -> None:
@@ -120,6 +122,7 @@ def organize(
         )
 
     try:
+        index = load_content_index(target_path)
         files, symlinks, walk_errors = _collect(source_path, target_path)
         for path, message in walk_errors:
             record(_failed(path, message))
@@ -134,7 +137,7 @@ def organize(
         for item in items:
             try:
                 rows = _sidecar_rows(item)
-                rows.append(_process_item(item, target_path, planned, dry_run, copy))
+                rows.append(_process_item(item, target_path, planned, dry_run, copy, index))
             except Exception as exc:
                 logger.error("failed %s: %s", item.source, exc)
                 rows = [_failed(item.source, f"{type(exc).__name__}: {exc}", item.date_source, item.detail)]
@@ -142,6 +145,11 @@ def organize(
                 record(outcome)
     finally:
         manifest.close()
+        if index is not None:
+            try:
+                index.save()
+            except OSError as exc:
+                logger.warning("could not save content index: %s", exc)
         for attached in list(logger.handlers):
             attached.close()
             logger.removeHandler(attached)
@@ -153,7 +161,7 @@ def format_summary(result: RunResult) -> str:
     undated = sum(
         1
         for outcome in result.outcomes
-        if outcome.date_source == "undated" and outcome.status in {"copied", "dry_run", "skipped_duplicate"}
+        if outcome.date_source == "undated" and outcome.status in {"copied", "dry_run", "duplicate"}
     )
     failed = counts.get("failed", 0)
     if result.dry_run:
@@ -165,7 +173,7 @@ def format_summary(result: RunResult) -> str:
     lines.extend(
         [
             f"Copied: {counts.get('copied', 0)}",
-            f"Skipped identical: {counts.get('skipped_duplicate', 0)}",
+            f"Duplicates: {counts.get('duplicate', 0)}",
             f"Dry-run planned: {counts.get('dry_run', 0)}",
             f"Undated: {undated}",
             f"Failed: {failed}",
@@ -350,12 +358,15 @@ def _unify_pair(still: _Item, mov: _Item) -> None:
     other.detail = f"{other.detail}; {note}" if other.detail else note
 
 
-def _process_item(item: _Item, target: Path, planned: dict[Path, dict[str, str]], dry_run: bool, copier) -> Outcome:
+def _process_item(item: _Item, target: Path, planned: dict[Path, dict[str, str]], dry_run: bool, copier, index) -> Outcome:
     source = item.source
     try:
         digest = hash_file(source)
     except OSError as exc:
         return _failed(source, f"{type(exc).__name__}: {exc}", item.date_source, item.detail)
+    existing = index.find(digest)
+    if existing is not None:
+        return _duplicate_outcome(source, existing, digest, item, dry_run)
     directory = destination_directory(target, item.when)
     try:
         destination, kind = _allocate(directory, source.name, item.when, digest, planned)
@@ -363,24 +374,12 @@ def _process_item(item: _Item, target: Path, planned: dict[Path, dict[str, str]]
     except (OSError, RuntimeError, ValueError) as exc:
         return _failed(source, f"{type(exc).__name__}: {exc}", item.date_source, item.detail, digest)
     if kind == "duplicate":
-        if destination.is_file() and not destination.is_symlink():
-            note = "identical content already at destination"
-        else:
-            note = "identical content already planned in this run"
-        if dry_run:
-            note += "; not copied"
-        return Outcome(
-            str(source.absolute()),
-            str(destination.absolute()),
-            digest,
-            item.date_source,
-            "skipped_duplicate",
-            note,
-        )
+        return _duplicate_outcome(source, destination, digest, item, dry_run)
     bucket = planned[directory.absolute()]
     bucket[destination.name] = digest
     detail = item.detail
     if dry_run:
+        index.remember(digest, destination)
         return Outcome(
             str(source.absolute()),
             str(destination.absolute()),
@@ -398,6 +397,7 @@ def _process_item(item: _Item, target: Path, planned: dict[Path, dict[str, str]]
             bucket.pop(destination.name, None)
         logger.error("copy failed for %s: %s", source, exc)
         return _failed(source, f"{type(exc).__name__}: {exc}", item.date_source, detail, digest, destination)
+    index.remember(digest, destination)
     return Outcome(
         str(source.absolute()),
         str(destination.absolute()),
@@ -405,6 +405,23 @@ def _process_item(item: _Item, target: Path, planned: dict[Path, dict[str, str]]
         item.date_source,
         "copied",
         f"{detail}; verified" if detail else "verified",
+    )
+
+
+def _duplicate_outcome(source: Path, destination: Path, digest: str, item: _Item, dry_run: bool) -> Outcome:
+    if destination.is_file() and not destination.is_symlink():
+        note = "identical content already in target"
+    else:
+        note = "identical content already planned in this run"
+    if dry_run:
+        note += "; not copied"
+    return Outcome(
+        str(source.absolute()),
+        str(destination.absolute()),
+        digest,
+        item.date_source,
+        "duplicate",
+        note,
     )
 
 

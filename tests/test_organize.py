@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from chronoframe.copying import discard_partial, hash_file, safe_copy
+from chronoframe.index import load_content_index
 from chronoframe.dates import (
     _read_quicktime_create_date,
     find_tool,
@@ -127,8 +128,11 @@ class ChronoCase(unittest.TestCase):
         self.assertEqual(rows["Album/IMG_0001.HEIC"].date_source, "exif:DateTimeOriginal")
         self.assertEqual(rows["Album/IMG_0001.MOV"].date_source, "paired:exif:DateTimeOriginal")
 
-        self.assertEqual(rows["zz_dup/photo.jpg"].status, "skipped_duplicate")
+        self.assertEqual(rows["zz_dup/photo.jpg"].status, "duplicate")
         self.assertEqual(_dest(rows["zz_dup/photo.jpg"], target), _dest(rows["photo.jpg"], target))
+        self.assertEqual(rows["zz_alias/vacation.jpg"].status, "duplicate")
+        self.assertEqual(_dest(rows["zz_alias/vacation.jpg"], target), _dest(rows["photo.jpg"], target))
+        self.assertFalse(any(path.endswith("vacation.jpg") for path in _media_files(target)))
         self.assertEqual(
             _dest(rows["zz_coll/photo.jpg"], target),
             f"2012/2012-01-08/{PHOTO_PREFIX} photo -2.jpg",
@@ -194,7 +198,9 @@ class ChronoCase(unittest.TestCase):
         )
         rows = _rows(result, source)
         self.assertEqual(rows["photo.jpg"].status, "dry_run")
-        self.assertEqual(rows["zz_dup/photo.jpg"].status, "skipped_duplicate")
+        self.assertEqual(rows["zz_dup/photo.jpg"].status, "duplicate")
+        self.assertEqual(rows["zz_alias/vacation.jpg"].status, "duplicate")
+        self.assertEqual(_dest(rows["zz_alias/vacation.jpg"], target), _dest(rows["photo.jpg"], target))
         self.assertEqual(rows["clip.mov"].date_source, "quicktime:CreateDate")
         self.assertTrue(rows["photo.jpg"].sha256)
         self.assertEqual(_dest(rows["mystery.bin"], target), "_undated/mystery.bin")
@@ -204,7 +210,7 @@ class ChronoCase(unittest.TestCase):
         self.assertIn("dry_run", text)
         self.assertIn("quicktime:CreateDate", text)
         self.assertIn("takeout:photoTakenTime", text)
-        self.assertIn("skipped_duplicate", text)
+        self.assertIn(",duplicate,", text)
 
     def test_second_run_skips_without_touching_destination(self) -> None:
         source, target = self._library()
@@ -218,7 +224,7 @@ class ChronoCase(unittest.TestCase):
         self.assertEqual(photo.stat().st_mtime, mtime)
         self.assertEqual(photo.read_bytes(), body)
         self.assertNotIn("copied", {outcome.status for outcome in second.outcomes})
-        self.assertIn("skipped_duplicate", {outcome.status for outcome in second.outcomes})
+        self.assertIn("duplicate", {outcome.status for outcome in second.outcomes})
 
     def test_refile_of_copies_still_uses_capture_date(self) -> None:
         source, target = self._library()
@@ -433,6 +439,58 @@ class ChronoCase(unittest.TestCase):
         # The synthetic HEIC is not a real HEIC container. ExifTool skips it and the builtin reader supplies the date.
         self.assertIn("reader=builtin", rows["Album/IMG_0001.HEIC"].detail)
         self.assertEqual(rows["Album/IMG_0001.MOV"].date_source, "paired:exif:DateTimeOriginal")
+
+    def test_same_bytes_under_a_different_name_anywhere_in_the_target(self) -> None:
+        source = self.root / "source"
+        target = self.root / "target"
+        source.mkdir()
+        target.mkdir()
+        photo = jpeg_with_exif("2012:01:08 10:13:07", comment=b"shared")
+        (source / "photo.jpg").write_bytes(photo)
+        (source / "album").mkdir()
+        (source / "album" / "vacation.jpg").write_bytes(photo)
+        handmade = target / "loose" / "handmade.jpg"
+        handmade.parent.mkdir(parents=True)
+        handmade.write_bytes(photo)
+
+        result = organize(
+            source,
+            target,
+            manifest_path=self.root / "manifest.csv",
+            log_path=self.root / "organizer.log",
+            now=NOW,
+        )
+        rows = _rows(result, source)
+        handmade_path = str(handmade.absolute())
+        self.assertEqual(rows["photo.jpg"].status, "duplicate")
+        self.assertEqual(rows["photo.jpg"].destination_path, handmade_path)
+        self.assertEqual(rows["album/vacation.jpg"].status, "duplicate")
+        self.assertEqual(rows["album/vacation.jpg"].destination_path, handmade_path)
+        self.assertFalse((target / "2012").exists())
+        self.assertTrue((target / "_chronoframe-logs" / "content-index.json").is_file())
+
+        warmed = load_content_index(target)
+        self.assertEqual(warmed.files_hashed, 0)
+        self.assertEqual(warmed.find(hash_file(handmade)), handmade.absolute())
+
+        # A prior manifest supplies the hash, so deleting the cache must not cause a rehash.
+        (target / "_chronoframe-logs" / "content-index.json").unlink()
+        seed = target / "_chronoframe-logs" / "seed"
+        seed.mkdir()
+        (seed / "manifest.csv").write_text(
+            "source_path,destination_path,sha256,date_source,status,detail\n"
+            f"seed,{handmade_path},{hash_file(handmade)},exif:DateTimeOriginal,copied,seed\n",
+            encoding="utf-8",
+        )
+        calls: list[Path] = []
+
+        def counting(path: Path) -> str:
+            calls.append(path)
+            return hash_file(path)
+
+        indexed = load_content_index(target, hasher=counting)
+        self.assertEqual(calls, [])
+        self.assertEqual(indexed.find(hash_file(handmade)), handmade.absolute())
 
     def test_cli_dry_run_and_refuses_same_directory(self) -> None:
         source, target = self._library()
