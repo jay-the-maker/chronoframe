@@ -7,6 +7,8 @@ import csv
 import logging
 import os
 import re
+import secrets
+import unicodedata
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -104,7 +106,7 @@ def organize(
     target_path = Path(target)
     _validate_roots(source_path, target_path)
     clock = _local_now(now)
-    manifest, log_file = _open_outputs(target_path, manifest_path, log_path)
+    manifest, log_file = _open_outputs(target_path, manifest_path, log_path, dry_run)
     copy = copier or safe_copy
     index = None
     outcomes: list[Outcome] = []
@@ -197,7 +199,7 @@ def _validate_roots(source: Path, target: Path) -> None:
         same = os.path.samefile(source, target)
     except OSError:
         same = False
-    if same or source.absolute() == target.absolute():
+    if same or _real(source) == _real(target):
         raise ValueError("source and target must be different directories")
 
 
@@ -209,15 +211,19 @@ def _local_now(now: datetime | None) -> datetime:
     return now.replace(microsecond=0)
 
 
-def _open_outputs(target: Path, manifest_path: Path | str | None, log_path: Path | str | None):
+def _open_outputs(target: Path, manifest_path: Path | str | None, log_path: Path | str | None, dry_run: bool):
     if manifest_path is None or log_path is None:
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        run_dir = target / "_chronoframe-logs" / f"{stamp}-{os.getpid()}"
-        ensure_dir_within(target, run_dir)
+        run_dir = _unique_run_dir(target)
+        # Dry-run output is named so the content index never reads it as evidence.
+        manifest_name = "dry-run.csv" if dry_run else "manifest.csv"
         if manifest_path is None:
-            manifest_path = run_dir / "manifest.csv"
+            manifest_path = run_dir / manifest_name
         if log_path is None:
             log_path = run_dir / "organizer.log"
+        if dry_run:
+            marker = run_dir / "dry-run"
+            if not marker.exists():
+                marker.write_bytes(b"")
     manifest_file = Path(manifest_path)
     log_file = Path(log_path)
     if manifest_file.exists() or manifest_file.is_symlink():
@@ -254,7 +260,7 @@ def _collect(source: Path, target: Path) -> tuple[list[Path], list[Path], list[t
         kept: list[str] = []
         for name in dirnames:
             child = current / name
-            if name == "_chronoframe-logs":
+            if name in {"_admin", "_chronoframe-logs"}:
                 continue
             try:
                 if child.is_symlink():
@@ -364,7 +370,7 @@ def _process_item(item: _Item, target: Path, planned: dict[Path, dict[str, str]]
         digest = hash_file(source)
     except OSError as exc:
         return _failed(source, f"{type(exc).__name__}: {exc}", item.date_source, item.detail)
-    existing = index.find(digest)
+    existing = index.confirm(digest)
     if existing is not None:
         return _duplicate_outcome(source, existing, digest, item, dry_run)
     directory = destination_directory(target, item.when)
@@ -379,7 +385,7 @@ def _process_item(item: _Item, target: Path, planned: dict[Path, dict[str, str]]
     bucket[destination.name] = digest
     detail = item.detail
     if dry_run:
-        index.remember(digest, destination)
+        index.reserve(digest, destination)
         return Outcome(
             str(source.absolute()),
             str(destination.absolute()),
@@ -397,6 +403,7 @@ def _process_item(item: _Item, target: Path, planned: dict[Path, dict[str, str]]
             bucket.pop(destination.name, None)
         logger.error("copy failed for %s: %s", source, exc)
         return _failed(source, f"{type(exc).__name__}: {exc}", item.date_source, detail, digest, destination)
+    index.reserve(digest, destination)
     index.remember(digest, destination)
     return Outcome(
         str(source.absolute()),
@@ -442,12 +449,18 @@ def _allocate(
             existing[entry.name] = entry
     reserved = planned.get(directory.absolute(), {})
     _, ext = split_ext(original_name)
+    existing_by_key: dict[str, Path] = {}
+    for item, item_path in existing.items():
+        existing_by_key.setdefault(_name_key(item), item_path)
+    reserved_by_key = {_name_key(item): (item, item_hash) for item, item_hash in reserved.items()}
     names = list(existing) + list(reserved)
     highest = _highest_collision(names, ext)
     numbers: list[int | None] = [None, *range(2, max(highest, 2) + 1)]
     first_free: Path | None = None
     for collision in numbers:
-        path, relation = _consider(directory, original_name, when, collision, src_hash, existing, reserved)
+        path, relation = _consider(
+            directory, original_name, when, collision, src_hash, existing_by_key, reserved_by_key
+        )
         if relation == "duplicate":
             return path, "duplicate"
         if relation == "free" and first_free is None:
@@ -456,7 +469,9 @@ def _allocate(
         return first_free, "new"
     collision = max(highest + 1, 2)
     while collision <= 5000:
-        path, relation = _consider(directory, original_name, when, collision, src_hash, existing, reserved)
+        path, relation = _consider(
+            directory, original_name, when, collision, src_hash, existing_by_key, reserved_by_key
+        )
         if relation == "duplicate":
             return path, "duplicate"
         if relation == "free":
@@ -471,18 +486,21 @@ def _consider(
     when: datetime | None,
     collision: int | None,
     src_hash: str,
-    existing: dict[str, Path],
-    reserved: dict[str, str],
+    existing_by_key: dict[str, Path],
+    reserved_by_key: dict[str, tuple[str, str]],
 ) -> tuple[Path, str]:
     name = compose_filename(original_name, when, collision)
     if Path(name).name != name or name in {".", ".."}:
         raise RuntimeError(f"unsafe file name {name!r}")
     path = directory / name
-    if name in reserved:
-        if reserved[name] == src_hash:
-            return path, "duplicate"
+    key = _name_key(name)
+    reserved_hit = reserved_by_key.get(key)
+    if reserved_hit is not None:
+        reserved_name, reserved_hash = reserved_hit
+        if reserved_hash == src_hash:
+            return directory / reserved_name, "duplicate"
         return path, "taken"
-    current = existing.get(name)
+    current = existing_by_key.get(key)
     if current is not None:
         try:
             digest = hash_file(current)
@@ -495,7 +513,7 @@ def _consider(
 
 
 def _highest_collision(names: list[str], ext: str) -> int:
-    pattern = re.compile(r" -([1-9][0-9]*)" + re.escape(ext) + r"$")
+    pattern = re.compile(r" -([1-9][0-9]*)" + re.escape(ext) + r"$", re.IGNORECASE)
     highest = 1
     for name in names:
         match = pattern.search(name)
@@ -522,15 +540,43 @@ def ensure_dir_within(target: Path, directory: Path) -> None:
 
 
 def _assert_within(target: Path, path: Path) -> None:
-    path.absolute().relative_to(target.absolute())
+    _real(path).relative_to(_real(target))
+
+
+def _real(path: Path) -> Path:
+    return Path(os.path.realpath(path))
 
 
 def _is_within(child: Path, parent: Path) -> bool:
     try:
-        child.absolute().relative_to(parent.absolute())
+        _real(child).relative_to(_real(parent))
     except ValueError:
         return False
     return True
+
+
+def _name_key(name: str) -> str:
+    """Identity of a directory entry on a case-insensitive, NFD-normalizing volume."""
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+def _unique_run_dir(target: Path) -> Path:
+    """``Target/_admin/chronoframe/runs/<stamp>-<pid>-<token>``.
+
+    The token keeps two runs in the same process and the same UTC second apart.
+    """
+    base = target / "_admin" / "chronoframe" / "runs"
+    for _ in range(8):
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        run_dir = base / f"{stamp}-{os.getpid()}-{secrets.token_hex(4)}"
+        if run_dir.exists() or run_dir.is_symlink():
+            continue
+        try:
+            ensure_dir_within(target, run_dir)
+        except FileExistsError:
+            continue
+        return run_dir
+    raise FileExistsError("could not allocate a unique run directory")
 
 
 def _sidecar_rows(item: _Item) -> list[Outcome]:

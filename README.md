@@ -35,7 +35,7 @@ python3 -m chronoframe --source /path/to/dump --target /path/to/archive --dry-ru
 
 Originals stay where they are. The target only receives new copies. If the same sha256 is already anywhere in the target, under any filename, the file is skipped. The manifest status is `duplicate` and the destination column is the existing path.
 
-Each run writes a CSV manifest and a log. The default location is `Target/_chronoframe-logs/<timestamp>-<pid>/`. Dry-run writes that same record and does not create year folders. Pass `--manifest` and `--log` to put them somewhere else. Those paths must not already exist; the tool will not overwrite them.
+Each real run writes a CSV manifest and a log under `Target/_admin/chronoframe/runs/<timestamp>-<pid>-<token>/`. That token keeps two runs that start in the same second from sharing a directory. Dry-run writes only under `_admin` (`dry-run.csv`, not `manifest.csv`) and does not create year folders. The media tree stays media: logs, manifests, and the content index are not date-folder files. Pass `--manifest` and `--log` to put a run's record somewhere else. Those paths must not already exist; the tool will not overwrite them.
 
 ## Where the date comes from
 
@@ -52,7 +52,7 @@ These are not capture dates:
 
 - filesystem mtime or birth time
 - EXIF `DateTime` (tag `0x0132`) and ExifTool `Composite` / `File` dates, which often repeat the file time
-- years **1969** and **1970** (epoch-reset values, including a timezone-shifted Unix epoch)
+- years **1904**, **1969**, and **1970** (QuickTime epoch, and the Unix epoch including a timezone-shifted 1969-12-31)
 - years before 1900
 - anything more than 24 hours ahead of the computer's clock
 - a timestamp typed into the file name, such as `120108101307`
@@ -65,11 +65,11 @@ If the file name already starts with `YYYY-MM-DDTHHMMSS `, that prefix is not ad
 
 - Copy only. The tool never moves or deletes a source file, and it never overwrites a file that was already in the target.
 - sha256 is computed on the source and again on the copy. They have to match.
-- Dedup is by content across the whole target. The index is built from earlier `_chronoframe-logs` manifests, then by hashing target files that no manifest lists. It is cached at `Target/_chronoframe-logs/content-index.json` (size and mtime), so a rerun does not read those files again. A manifest entry is trusted while that destination path still exists.
-- The same name with different bytes is stored as `name -2.ext`, then ` -3`, and so on, with the suffix before the extension. That happens only when the new bytes are not already in the target.
+- Dedup is by content across the whole target. The index is a hint: prior `manifest.csv` rows whose status is `copied` or `duplicate`, plus a cache at `Target/_admin/chronoframe/content-index.json` for files no manifest lists. Dry-run files are not evidence. Before a file is skipped, the candidate in the target is hashed again. If it is missing or the hash differs, the hint is dropped and the file is copied.
+- The same name with different bytes, including names that differ only by case or by Unicode normalization (NFC/NFD), is stored as `name -2.ext`, then ` -3`, and so on. That happens only when the new bytes are not already in the target.
 - The file name is kept within 255 bytes by shortening the original-name portion. The timestamp, the collision suffix, and the extension are kept.
 - Symlinks are not followed. A symlink planted inside the target is not written through.
-- A crashed copy can leave a `.chronoframe-partial-...` file. Those are this tool's temporary files. It does not delete anything else. You can remove a leftover partial by hand; the next run will not treat it as a finished copy.
+- A crashed copy can leave a `.chronoframe-partial-...` file. Those are this tool's temporary files. It does not delete anything else. On a filesystem without hard links the verified temp is renamed into place, so a crash does not leave a short file under the official name. You can remove a leftover partial by hand.
 
 ## Dependencies
 

@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """sha256 index of a target tree.
 
-Known copies come from earlier ``_chronoframe-logs`` manifests. Files that no
-manifest mentions are hashed. The result is cached so a later run stats files
-instead of reading them again.
+Manifests and the on-disk cache are hints. A duplicate decision re-hashes the
+candidate file. Only real ``manifest.csv`` rows with status ``copied`` or
+``duplicate`` are hints. Dry-run output is never read.
 """
 
 from __future__ import annotations
@@ -11,12 +11,15 @@ from __future__ import annotations
 import csv
 import json
 import os
+import secrets
 from pathlib import Path
 
 from chronoframe.copying import hash_file
 
-LOG_DIR_NAME = "_chronoframe-logs"
+ADMIN_DIR_NAME = "_admin"
 CACHE_NAME = "content-index.json"
+MANIFEST_NAME = "manifest.csv"
+ACCEPTED_STATUS = {"copied", "duplicate"}
 _VERSION = 1
 
 
@@ -36,9 +39,54 @@ class ContentIndex:
         self.file_records = file_records
         self.manifest_sig = manifest_sig
         self.files_hashed = files_hashed
+        # Paths this run plans to create. Absent files here are not target evidence.
+        self.planned: dict[str, Path] = {}
 
     def find(self, digest: str) -> Path | None:
         return self.by_hash.get(digest.lower())
+
+    def reserve(self, digest: str, path: Path) -> None:
+        """Remember a destination this run is about to create or just created."""
+        self.planned.setdefault(digest.lower(), path)
+
+    def confirm(self, digest: str) -> Path | None:
+        """Return a path whose current bytes match ``digest``.
+
+        Cache and manifest hits are hints. A file on disk is hashed before it
+        counts. A hint that is missing or does not match is evicted.
+        """
+        digest = digest.lower()
+        planned = self.planned.get(digest)
+        if planned is not None and not _regular_file(planned):
+            return planned
+        seen: set[str] = set()
+        while True:
+            candidate = self.by_hash.get(digest)
+            if candidate is None:
+                return None
+            key = str(candidate.absolute()) if candidate.is_absolute() else str(candidate)
+            if key in seen:
+                return None
+            seen.add(key)
+            if not _regular_file(candidate):
+                self._drop_hint(digest, candidate)
+                continue
+            try:
+                actual = hash_file(candidate).lower()
+            except OSError:
+                self._drop_hint(digest, candidate)
+                continue
+            if actual == digest:
+                return candidate
+            self._drop_hint(digest, candidate)
+            self.remember(actual, candidate)
+        return None
+
+    def _drop_hint(self, digest: str, path: Path) -> None:
+        current = self.by_hash.get(digest)
+        if current is not None and _same_path(current, path):
+            self.by_hash.pop(digest, None)
+        self.file_records.pop(_path_key(path), None)
 
     def remember(self, digest: str, path: Path) -> None:
         """Record a copy from this run. The first path for a hash is kept."""
@@ -56,22 +104,24 @@ class ContentIndex:
 
     def save(self) -> None:
         """Write the cache. Manifest rows are re-statted so the next run can reuse them."""
-        if (self.target / LOG_DIR_NAME).is_symlink():
+        admin = _admin_dir(self.target)
+        if admin is None:
             return
         manifests = _manifest_files(self.target)
         self.manifest_sig = _manifest_signature(manifests)
         if not self.file_records and not self.manifest_sig:
             return
         _write_cache(
-            self.target / LOG_DIR_NAME / CACHE_NAME,
-            self.target,
+            admin / CACHE_NAME,
+            admin,
             {"version": _VERSION, "manifests": self.manifest_sig, "files": self.file_records},
         )
 
 
 def load_content_index(target: Path, *, hasher=hash_file) -> ContentIndex:
     """Build the target's content index, reusing the on-disk cache when it still matches."""
-    cache = _read_cache(target / LOG_DIR_NAME / CACHE_NAME)
+    admin = _admin_dir(target)
+    cache = _read_cache(admin / CACHE_NAME) if admin is not None else None
     manifests = _manifest_files(target)
     signature = _manifest_signature(manifests)
     cached_files = cache.get("files", {}) if cache else {}
@@ -142,7 +192,7 @@ def _iter_media_files(target: Path):
         current = Path(dirpath)
         kept = []
         for name in list(dirnames):
-            if name == LOG_DIR_NAME:
+            if name in {ADMIN_DIR_NAME, "_chronoframe-logs"}:
                 continue
             child = current / name
             if child.is_symlink():
@@ -157,16 +207,32 @@ def _iter_media_files(target: Path):
                 yield path
 
 
+def _admin_dir(target: Path) -> Path | None:
+    """``Target/_admin/chronoframe``, or None when that path is not a real directory chain."""
+    admin = target / ADMIN_DIR_NAME
+    chrono = admin / "chronoframe"
+    if admin.is_symlink() or chrono.is_symlink():
+        return None
+    if admin.exists() and not admin.is_dir():
+        return None
+    if chrono.exists() and not chrono.is_dir():
+        return None
+    return chrono
+
+
 def _manifest_files(target: Path) -> list[Path]:
-    log_dir = target / LOG_DIR_NAME
-    if not log_dir.is_dir() or log_dir.is_symlink():
+    log_dir = _admin_dir(target)
+    if log_dir is None or not log_dir.is_dir():
         return []
     found = []
     for dirpath, dirnames, filenames in os.walk(log_dir, followlinks=False):
         current = Path(dirpath)
         dirnames[:] = [name for name in dirnames if not (current / name).is_symlink()]
+        # A dry-run directory is not evidence, even if its CSV was renamed.
+        if (current / "dry-run").is_file():
+            continue
         for name in filenames:
-            if name != "manifest.csv":
+            if name != MANIFEST_NAME:
                 continue
             path = current / name
             if _regular_file(path):
@@ -178,10 +244,15 @@ def _hashes_from_manifests(manifests: list[Path], target: Path) -> dict[str, str
     """Path to sha256 for destination files that still exist. Later manifests win per path."""
     found: dict[str, str] = {}
     for manifest in manifests:
+        if manifest.name != MANIFEST_NAME or (manifest.parent / "dry-run").is_file():
+            continue
         try:
             with manifest.open(newline="", encoding="utf-8") as handle:
                 for row in csv.DictReader(handle):
                     if not isinstance(row, dict):
+                        continue
+                    status = str(row.get("status") or "").strip()
+                    if status not in ACCEPTED_STATUS:
                         continue
                     digest = str(row.get("sha256") or "").strip().lower()
                     dest = str(row.get("destination_path") or "").strip()
@@ -221,16 +292,29 @@ def _read_cache(path: Path) -> dict | None:
     return data
 
 
-def _write_cache(path: Path, target: Path, payload: dict) -> None:
-    log_dir = target / LOG_DIR_NAME
-    if log_dir.is_symlink():
+def _write_cache(path: Path, log_dir: Path, payload: dict) -> None:
+    parent = log_dir.parent
+    if parent.is_symlink() or log_dir.is_symlink():
+        return
+    if parent.exists() and not parent.is_dir():
         return
     if log_dir.exists() and not log_dir.is_dir():
         return
+    parent.mkdir(mode=0o755, exist_ok=True)
     log_dir.mkdir(mode=0o755, exist_ok=True)
-    temporary = log_dir / f".chronoframe-partial-index-{os.getpid()}"
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    temporary = None
+    fd = -1
+    for _ in range(8):
+        candidate = log_dir / f".chronoframe-partial-index-{secrets.token_hex(8)}"
+        try:
+            fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            temporary = candidate
+            break
+        except FileExistsError:
+            continue
+    if temporary is None or fd < 0:
+        raise FileExistsError("could not allocate an index temp file")
     try:
         view = memoryview(encoded)
         while view:
@@ -259,10 +343,21 @@ def _regular_file(path: Path) -> bool:
 
 def _within(child: Path, parent: Path) -> bool:
     try:
-        child.absolute().relative_to(parent.absolute())
+        Path(os.path.realpath(child)).relative_to(Path(os.path.realpath(parent)))
     except ValueError:
         return False
     return True
+
+
+def _same_path(left: Path, right: Path) -> bool:
+    return os.path.normcase(str(left.absolute())) == os.path.normcase(str(right.absolute()))
+
+
+def _path_key(path: Path) -> str:
+    try:
+        return str(path.absolute())
+    except OSError:
+        return str(path)
 
 
 def _mtime_ns(info: os.stat_result) -> int:
